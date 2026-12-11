@@ -14,6 +14,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -33,7 +34,7 @@ func localOnly(h http.HandlerFunc) http.HandlerFunc {
 			host = r.RemoteAddr
 		}
 		ip := net.ParseIP(host)
-		if ip == nil || !(ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast()) {
+		if proxied(r) || ip == nil || !(ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast()) {
 			writeJSON(w, http.StatusForbidden, map[string]any{"error": "Scanning only works on the PC that runs the Warehouse Sync Server"})
 			return
 		}
@@ -100,7 +101,7 @@ func (s *server) scan(w http.ResponseWriter, r *http.Request) {
 		Device, Source, Color string
 		Dpi                   int
 	}
-	_ = json.NewDecoder(r.Body).Decode(&req)
+	_ = json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req)
 	if req.Dpi < 72 || req.Dpi > 1200 {
 		req.Dpi = 200
 	}

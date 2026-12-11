@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -62,7 +63,7 @@ func cachedPrinters() []string {
 // POST /api/print-test?printer=NAME — print a small text test page. Loopback only
 // (the dashboard runs on the server PC), so it needs no pairing code.
 func (s *server) printTest(w http.ResponseWriter, r *http.Request) {
-	if !isLoopback(r) {
+	if r.Method != http.MethodPost || !onServerPC(r) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Test printing can only be started from the server PC."})
 		return
 	}
@@ -102,7 +103,7 @@ var pngPrefix = regexp.MustCompile(`^data:image/png;base64,`)
 // platform printer.
 func (s *server) print(w http.ResponseWriter, r *http.Request) {
 	var req printReq
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r.Body, 100<<20)).Decode(&req); err != nil {
 		writeJSON(w, 400, map[string]any{"error": "bad request"})
 		return
 	}

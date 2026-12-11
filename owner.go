@@ -35,7 +35,9 @@ func proxied(r *http.Request) bool {
 }
 
 // onServerPC: someone at the server PC itself, not a device on the network and not the tunnel.
-func onServerPC(r *http.Request) bool { return isLoopback(r) && !proxied(r) }
+// The address must also say localhost, so a web page whose own name was pointed at
+// 127.0.0.1 ("DNS rebinding") can't use the owner tools.
+func onServerPC(r *http.Request) bool { return isLoopback(r) && !proxied(r) && hostIsLocal(r) }
 
 func ownerOnly(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {

@@ -24,6 +24,7 @@ func newTest(t *testing.T, hosted bool) *tsrv {
 	t.Helper()
 	pbkdf2Iter = 1000
 	runSaver = false
+	guard = newCodeGuard()
 	dir := t.TempDir()
 	s := newServer(dir)
 	_ = os.MkdirAll(filepath.Join(dir, "attachments"), 0o755)

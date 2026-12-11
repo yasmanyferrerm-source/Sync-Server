@@ -197,7 +197,7 @@ func (s *server) listen(mux *http.ServeMux) {
 		time.Sleep(500 * time.Millisecond)
 		openBrowser(fmt.Sprintf("http://localhost:%d/status", s.cfg.Port))
 	}()
-	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 20 * time.Second}
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 20 * time.Second, ReadTimeout: 15 * time.Minute, IdleTimeout: 2 * time.Minute}
 	go s.watchdog(srv)
 	if debugAfterStart != nil {
 		debugAfterStart(s)
@@ -543,7 +543,12 @@ func (s *server) auth(h http.HandlerFunc) http.HandlerFunc {
 		if code == "" {
 			code = r.URL.Query().Get("code")
 		}
+		if guard.locked(r) {
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "Too many wrong pairing codes. Try again in 15 minutes."})
+			return
+		}
 		if subtle.ConstantTimeCompare([]byte(code), []byte(s.cfg.Code)) != 1 && !s.hostedPass(r) {
+			guard.fail(r)
 			time.Sleep(400 * time.Millisecond) // slow down guessing
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Wrong pairing code"})
 			return
@@ -604,7 +609,9 @@ func (s *server) changes(w http.ResponseWriter, r *http.Request) {
 		}
 		seen[k] = true
 		if e.Coll == "" {
-			top[e.Key] = s.db[e.Key]
+			if !hiddenCollsFor(role)[e.Key] && (role != "warehouse" || e.Key != "items") {
+				top[e.Key] = s.db[e.Key]
+			}
 			continue
 		}
 		if e.Del {
@@ -654,9 +661,19 @@ func (s *server) push(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if role != "admin" {
+		// The app never sends these; only an admin (or a server without accounts) may
+		// replace whole top-level values or seed an empty store.
+		if req.Seed {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "Only an administrator can load the first data onto the server.", "rev": s.rev})
+			return
+		}
+		req.Top, req.DB = nil, nil
+	}
 	if role == "warehouse" {
 		s.protectWarehousePush(&req)
 	}
+	sanitizePush(&req)
 	// first device to connect to an empty server: its whole database becomes the shared data
 	if req.Seed {
 		if arrLen(s.db["items"]) > 0 || arrLen(s.db["tx"]) > 0 {
@@ -864,6 +881,10 @@ func (s *server) file(w http.ResponseWriter, r *http.Request) {
 	full := filepath.Join(s.dir, filepath.FromSlash(rel))
 	switch r.Method {
 	case http.MethodPut, http.MethodPost:
+		if blockedUpload(rel) {
+			writeJSON(w, 400, map[string]any{"error": "This kind of file can't be attached."})
+			return
+		}
 		_ = os.MkdirAll(filepath.Dir(full), 0o755)
 		f, err := os.Create(full + ".tmp")
 		if err != nil {
@@ -880,6 +901,10 @@ func (s *server) file(w http.ResponseWriter, r *http.Request) {
 		_ = os.Rename(full+".tmp", full)
 		writeJSON(w, 200, map[string]any{"ok": true})
 	case http.MethodGet:
+		// a download, never a page that runs on the server's address
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Content-Security-Policy", "sandbox")
+		w.Header().Set("Content-Disposition", "attachment")
 		http.ServeFile(w, r, full)
 	default:
 		http.Error(w, "method", 405)

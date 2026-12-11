@@ -1,0 +1,56 @@
+name: Test build (branches)
+
+# Builds a TEST sync server from a work branch (not main) so it can be tried before merging.
+# Published as a PRE-RELEASE with its own tag, so it never becomes the "latest" release.
+on:
+  push:
+    branches: [ 'claude/project-thread-prluah' ]
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+concurrency:
+  group: test-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    if: github.ref != 'refs/heads/main' && github.ref != 'refs/heads/master'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version: '1.24' }
+
+      - name: Name this test build
+        id: v
+        run: |
+          B=$(echo "${GITHUB_REF_NAME}" | sed 's#.*/##' | tr -c 'A-Za-z0-9-' '-' | sed 's/-*$//')
+          echo "v=$(grep -oP 'const version = \"\K[0-9.]+' main.go)" >> "$GITHUB_OUTPUT"
+          echo "tag=test-sync-$B-${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+          echo "short=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Test
+        run: go vet ./... && go test -count=1 ./...
+
+      - name: Build Windows executable
+        env: { GOOS: windows, GOARCH: amd64, CGO_ENABLED: '0' }
+        run: |
+          go build -trimpath -ldflags "-s -w -H=windowsgui" -o "Warehouse Sync Server.exe" .
+          mkdir -p dist && cp "Warehouse Sync Server.exe" dist/
+          cd dist && zip "Warehouse-Sync-Server-${{ steps.v.outputs.v }}-test.zip" "Warehouse Sync Server.exe"
+
+      - name: Publish as a pre-release (never "latest")
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.v.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: TEST Sync Server v${{ steps.v.outputs.v }} (${{ github.ref_name }} @ ${{ steps.v.outputs.short }})
+          prerelease: true
+          make_latest: false
+          body: |
+            Test build from branch `${{ github.ref_name }}` (commit ${{ steps.v.outputs.short }}). Not merged.
+            Windows: back up the `sync-data` folder, stop the running server, replace `Warehouse Sync Server.exe`
+            with this one (keep `sync-data` next to it) and start it again. To go back, put the old .exe back.
+          files: dist/Warehouse-Sync-Server-${{ steps.v.outputs.v }}-test.zip
