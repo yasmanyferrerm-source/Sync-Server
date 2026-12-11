@@ -127,12 +127,14 @@ func TestPushDropsValuesThatRunCode(t *testing.T) {
 		"changes": map[string]any{"shipments": map[string]any{"up": []any{
 			map[string]any{"id": "<img src=x onerror=alert(1)>", "status": "DRAFT"},
 			map[string]any{"id": "SH-000001", "status": "DRAFT"},
+		}}, "pos": map[string]any{"up": []any{
+			map[string]any{"id": "O'Neil 44", "status": "OPEN"},
 		}}},
 	}, opt{code: true})
 	x.must(c, 200, m, "push")
 	c, m = x.call("GET", "/api/state", nil, opt{code: true})
 	js := mustJSON(m)
-	if strings.Contains(js, "onerror") || !strings.Contains(js, "SH-000001") || !strings.Contains(js, "Buckeye") {
+	if strings.Contains(js, "onerror") || !strings.Contains(js, "SH-000001") || !strings.Contains(js, "O'Neil 44") || !strings.Contains(js, "Buckeye") {
 		t.Fatalf("unsafe values kept or safe ones lost: %s", js)
 	}
 	ok := "data:image/png;base64,iVBORw0KGgo="

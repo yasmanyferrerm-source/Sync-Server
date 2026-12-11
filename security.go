@@ -95,11 +95,12 @@ func (g *codeGuard) fail(r *http.Request) {
 }
 
 // ---------------------------------------------------------------- synced values
-// Record ids are document numbers ("SH-000123") or plain numbers. Characters that
-// mean something in HTML are never part of one, so a record carrying them is refused.
+// Record ids are document numbers ("SH-000123"), plain numbers or a typed PO number.
+// < > and " are never part of one and are what turn a value into page markup, so a
+// record carrying them is refused. An apostrophe (a PO typed as "O'Neil 44") is kept.
 func unsafeID(v any) bool {
 	s, ok := v.(string)
-	return ok && strings.ContainsAny(s, "<>\"'`")
+	return ok && strings.ContainsAny(s, "<>\"")
 }
 
 var logoRx = regexp.MustCompile(`^data:image/(png|jpeg|jpg|gif|webp);base64,[A-Za-z0-9+/=\s]+$`)
