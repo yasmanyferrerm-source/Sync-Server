@@ -34,11 +34,9 @@ func alreadyOurServer(port int) bool {
 // so only someone physically on the server PC can trigger it — never a LAN device).
 // Needed because the windowsgui build has no console window to close.
 func (s *server) shutdown(w http.ResponseWriter, r *http.Request) {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		host = r.RemoteAddr
-	}
-	if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
+	// onServerPC also refuses the Cloudflare Tunnel (it connects from 127.0.0.1) and
+	// other sites' pages; POST keeps a plain link or image from stopping it.
+	if r.Method != http.MethodPost || !onServerPC(r) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "The server can only be stopped from the PC it runs on."})
 		return
 	}
@@ -106,16 +104,23 @@ func (s *server) statusJSON(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"name": s.cfg.Name, "version": version, "port": s.cfg.Port, "nowMs": now.UnixMilli(), "limited": true})
 		return
 	}
+	// The pairing code opens all the data, so it is shown only at the server PC itself,
+	// not to every device on the Wi-Fi.
+	here := onServerPC(r)
+	code, dataDir := "", ""
+	if here {
+		code, dataDir = s.cfg.Code, s.dir
+	}
 	writeJSON(w, 200, map[string]any{
-		"onServer":     onServerPC(r),
+		"onServer":     here,
 		"hosted":       s.cfg.Hosted,
 		"companies":    others,
 		"name":         s.cfg.Name,
 		"version":      version,
 		"port":         s.cfg.Port,
-		"code":         s.cfg.Code,
+		"code":         code,
 		"phoneVersion": pv,
-		"dataDir":      s.dir,
+		"dataDir":      dataDir,
 		"ips":          lanIPs(),
 		"nowMs":        now.UnixMilli(),
 		"counts":       map[string]any{"items": items, "movements": mov, "revision": rev},
@@ -146,6 +151,7 @@ func trustedNet(r *http.Request) bool {
 // status serves the dashboard shell (a single self-contained page, no external
 // resources so it works on an offline LAN). It fills itself from /status.json.
 func (s *server) status(w http.ResponseWriter, r *http.Request) {
+	pageHeaders(w)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Write([]byte(dashboardHTML))
 }
@@ -387,7 +393,7 @@ const dashboardHTML = `<!doctype html>
         '<span class="seen" data-last="'+d.last+'">'+ago(d.last)+'</span></div>';
     }).join('');
 
-    document.getElementById('code').textContent = s.code||'—';
+    document.getElementById('code').textContent = s.code||(s.onServer?'—':'Shown on the server PC');
     var addrs = (s.ips||[]).map(function(ip){return '<div class="addr">http://'+esc(ip)+':'+s.port+'</div>';});
     addrs.push('<div class="addr">http://localhost:'+s.port+'</div>');
     document.getElementById('addrs').innerHTML = addrs.join('');
