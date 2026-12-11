@@ -32,7 +32,7 @@ import (
 	"time"
 )
 
-const version = "4.4.1"
+const version = "4.5.0"
 
 //go:embed www
 var wwwFS embed.FS
@@ -41,6 +41,9 @@ type config struct {
 	Port int    `json:"port"`
 	Code string `json:"code"`
 	Name string `json:"name"`
+	// Hosted: this server holds companies for the store builds of the app. Signed-in devices
+	// don't need the pairing code, and new businesses can create a company. Off by default.
+	Hosted bool `json:"hosted"`
 }
 
 type logEntry struct {
@@ -62,6 +65,8 @@ type server struct {
 	dirty     bool
 	devices   map[string]time.Time
 	usbPhones map[string]string // phones linked through the USB cable: serial -> model
+	smu       sync.Mutex
+	stores    map[string]*server // other companies' data stores (tenant.go), by company id
 }
 
 // collections whose records get document numbers; colliding new numbers are renumbered
@@ -74,43 +79,81 @@ var docRx = regexp.MustCompile(`^([A-Za-z]+-?)(\d+)$`)
 func main() {
 	exe, _ := os.Executable()
 	base := filepath.Dir(exe)
-	if len(os.Args) > 1 && os.Args[1] == "--dir" && len(os.Args) > 2 {
-		base = os.Args[2]
+	resetWho := ""
+	for i := 1; i < len(os.Args); i++ {
+		switch os.Args[i] {
+		case "--dir":
+			if i+1 < len(os.Args) {
+				base = os.Args[i+1]
+				i++
+			}
+		case "--reset-password": // server owner: give a user (e.g. a locked-out admin) a temporary password
+			if i+1 < len(os.Args) {
+				resetWho = os.Args[i+1]
+				i++
+			}
+		}
 	}
 	logPath = filepath.Join(base, "sync-server.log")
 	slog("---- starting Warehouse Sync Server v%s (PID %d) %s", version, os.Getpid(), uptimeNote())
-	s := &server{dir: filepath.Join(base, "sync-data"), devices: map[string]time.Time{}, usbPhones: map[string]string{}}
+	s := newServer(filepath.Join(base, "sync-data"))
 	if err := os.MkdirAll(filepath.Join(s.dir, "attachments"), 0o755); err != nil {
 		fatal("Cannot create the data folder: " + err.Error())
 	}
 	s.loadConfig()
+	if resetWho != "" {
+		ownerResetCLI(s, resetWho)
+		return
+	}
 	s.loadDB()
 	acc.init(s.dir)
 	slog("data loaded: %d items, revision %d", arrLen(s.db["items"]), s.rev)
 	go s.saver()
 
+	s.listen(s.routes())
+}
+
+func newServer(dir string) *server {
+	return &server{dir: dir, devices: map[string]time.Time{}, usbPhones: map[string]string{}, stores: map[string]*server{}}
+}
+
+// checkRev answers "has anything changed?" cheaply.
+func (s *server) checkRev(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	writeJSON(w, 200, map[string]any{"ok": true, "rev": s.rev})
+}
+
+// routes builds every endpoint. Data endpoints go through tenant(), which picks the
+// signed-in user's company store.
+func (s *server) routes() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/ping", s.cors(s.ping))
-	mux.HandleFunc("/api/state", s.cors(s.auth(s.userGate(s.state))))
-	mux.HandleFunc("/api/check", s.cors(s.auth(s.userGate(func(w http.ResponseWriter, r *http.Request) {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		writeJSON(w, 200, map[string]any{"ok": true, "rev": s.rev})
-	}))))
-	mux.HandleFunc("/api/changes", s.cors(s.auth(s.userGate(s.changes))))
-	mux.HandleFunc("/api/push", s.cors(s.auth(s.userGate(s.push))))
-	mux.HandleFunc("/api/file", s.cors(s.auth(s.userGate(s.file))))
+	mux.HandleFunc("/api/state", s.cors(s.auth(s.tenant(func(st *server) http.HandlerFunc { return st.state }))))
+	mux.HandleFunc("/api/check", s.cors(s.auth(s.tenant(func(st *server) http.HandlerFunc { return st.checkRev }))))
+	mux.HandleFunc("/api/changes", s.cors(s.auth(s.tenant(func(st *server) http.HandlerFunc { return st.changes }))))
+	mux.HandleFunc("/api/push", s.cors(s.auth(s.tenant(func(st *server) http.HandlerFunc { return st.push }))))
+	mux.HandleFunc("/api/file", s.cors(s.auth(s.tenant(func(st *server) http.HandlerFunc { return st.file }))))
 	mux.HandleFunc("/api/app-version", s.cors(s.appVersion))
 	// --- accounts (sign-in + roles). Opt-in: inert until an admin runs setup. ---
 	mux.HandleFunc("/api/auth/status", s.cors(s.auth(s.authStatus)))
 	mux.HandleFunc("/api/auth/setup", s.cors(s.auth(s.authSetup)))
+	mux.HandleFunc("/api/auth/create-company", s.cors(s.auth(s.authCreateCompany)))
 	mux.HandleFunc("/api/auth/login", s.cors(s.auth(s.authLogin)))
+	mux.HandleFunc("/api/auth/refresh", s.cors(s.auth(s.authRefresh)))
+	mux.HandleFunc("/api/auth/recover", s.cors(s.auth(s.authRecover)))
 	mux.HandleFunc("/api/auth/logout", s.cors(s.auth(s.authLogout)))
+	mux.HandleFunc("/api/auth/logout-all", s.cors(s.auth(s.authLogoutAll)))
 	mux.HandleFunc("/api/auth/me", s.cors(s.auth(s.authMe)))
 	mux.HandleFunc("/api/auth/password", s.cors(s.auth(s.authPassword)))
+	mux.HandleFunc("/api/auth/recovery-code", s.cors(s.auth(s.authRecoveryCode)))
 	mux.HandleFunc("/api/users", s.cors(s.auth(adminOnly(s.usersRoute))))
 	mux.HandleFunc("/api/users/update", s.cors(s.auth(adminOnly(s.usersUpdate))))
+	mux.HandleFunc("/api/users/transfer-admin", s.cors(s.auth(adminOnly(s.usersTransferAdmin))))
 	mux.HandleFunc("/api/company", s.cors(s.auth(adminOnly(s.companyUpdate))))
+	// --- server owner tools: only on the server PC itself (never through the tunnel), with the pairing code ---
+	mux.HandleFunc("/api/owner/companies", ownerOnly(s.auth(s.ownerCompanies)))
+	mux.HandleFunc("/api/owner/reset", ownerOnly(s.auth(s.ownerReset)))
 	mux.HandleFunc("/app/", s.appFiles)
 	mux.HandleFunc("/m/index.html", s.cors(func(w http.ResponseWriter, r *http.Request) { // the phone app (for silent updates)
 		b, err := wwwFS.ReadFile("www/m/index.html")
@@ -136,7 +179,10 @@ func main() {
 	mux.HandleFunc("/api/print-test", s.cors(s.printTest)) // loopback-only: triggered from the dashboard on the server PC
 	sub, _ := fs.Sub(wwwFS, "www")
 	mux.Handle("/", http.FileServer(http.FS(sub)))
+	return mux
+}
 
+func (s *server) listen(mux *http.ServeMux) {
 	// Bind the port. A healthy copy already running -> open its dashboard and exit;
 	// a frozen copy holding the port -> end it and take over (no more Task Manager).
 	ln, err := listenWithRecovery(s.cfg.Port)
@@ -151,7 +197,7 @@ func main() {
 		time.Sleep(500 * time.Millisecond)
 		openBrowser(fmt.Sprintf("http://localhost:%d/status", s.cfg.Port))
 	}()
-	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 20 * time.Second}
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 20 * time.Second, ReadTimeout: 15 * time.Minute, IdleTimeout: 2 * time.Minute}
 	go s.watchdog(srv)
 	if debugAfterStart != nil {
 		debugAfterStart(s)
@@ -497,7 +543,12 @@ func (s *server) auth(h http.HandlerFunc) http.HandlerFunc {
 		if code == "" {
 			code = r.URL.Query().Get("code")
 		}
-		if subtle.ConstantTimeCompare([]byte(code), []byte(s.cfg.Code)) != 1 {
+		if guard.locked(r) {
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "Too many wrong pairing codes. Try again in 15 minutes."})
+			return
+		}
+		if subtle.ConstantTimeCompare([]byte(code), []byte(s.cfg.Code)) != 1 && !s.hostedPass(r) {
+			guard.fail(r)
 			time.Sleep(400 * time.Millisecond) // slow down guessing
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Wrong pairing code"})
 			return
@@ -558,7 +609,9 @@ func (s *server) changes(w http.ResponseWriter, r *http.Request) {
 		}
 		seen[k] = true
 		if e.Coll == "" {
-			top[e.Key] = s.db[e.Key]
+			if !hiddenCollsFor(role)[e.Key] && (role != "warehouse" || e.Key != "items") {
+				top[e.Key] = s.db[e.Key]
+			}
 			continue
 		}
 		if e.Del {
@@ -608,9 +661,19 @@ func (s *server) push(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if role != "admin" {
+		// The app never sends these; only an admin (or a server without accounts) may
+		// replace whole top-level values or seed an empty store.
+		if req.Seed {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "Only an administrator can load the first data onto the server.", "rev": s.rev})
+			return
+		}
+		req.Top, req.DB = nil, nil
+	}
 	if role == "warehouse" {
 		s.protectWarehousePush(&req)
 	}
+	sanitizePush(&req)
 	// first device to connect to an empty server: its whole database becomes the shared data
 	if req.Seed {
 		if arrLen(s.db["items"]) > 0 || arrLen(s.db["tx"]) > 0 {
@@ -818,6 +881,10 @@ func (s *server) file(w http.ResponseWriter, r *http.Request) {
 	full := filepath.Join(s.dir, filepath.FromSlash(rel))
 	switch r.Method {
 	case http.MethodPut, http.MethodPost:
+		if blockedUpload(rel) {
+			writeJSON(w, 400, map[string]any{"error": "This kind of file can't be attached."})
+			return
+		}
 		_ = os.MkdirAll(filepath.Dir(full), 0o755)
 		f, err := os.Create(full + ".tmp")
 		if err != nil {
@@ -834,6 +901,10 @@ func (s *server) file(w http.ResponseWriter, r *http.Request) {
 		_ = os.Rename(full+".tmp", full)
 		writeJSON(w, 200, map[string]any{"ok": true})
 	case http.MethodGet:
+		// a download, never a page that runs on the server's address
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Content-Security-Policy", "sandbox")
+		w.Header().Set("Content-Disposition", "attachment")
 		http.ServeFile(w, r, full)
 	default:
 		http.Error(w, "method", 405)
